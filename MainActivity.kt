@@ -66,27 +66,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import rikka.shizuku.Shizuku
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     var onVolumeTrigger: (() -> Unit)? = null
 
-    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
-        if (grantResult == PackageManager.PERMISSION_GRANTED) {
-            ShizukuHalBooster.applyDimensity7400Boost(unlockLimits = true)
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        try {
-            Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
-        } catch (_: Throwable) {
-        }
-
         val action = intent?.action
         val isExternalCapture = action == MediaStore.ACTION_IMAGE_CAPTURE ||
             action == MediaStore.ACTION_IMAGE_CAPTURE_SECURE ||
@@ -147,13 +135,6 @@ class MainActivity : ComponentActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        try {
-            Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
-        } catch (_: Throwable) {
-        }
-    }
 }
 
 @Composable
@@ -192,9 +173,6 @@ fun CamaraAppScreen(
                     Manifest.permission.ACCESS_FINE_LOCATION
                 )
             )
-        } else {
-            ShizukuHalBooster.requestPermission()
-            ShizukuHalBooster.applyDimensity7400Boost(unlockLimits = true)
         }
     }
 
@@ -283,7 +261,6 @@ fun CamaraAppScreen(
             }
         )
     }
-    val hasMacroLens = remember { cameraEngine.hasMacroLens() }
 
     LaunchedEffect(aspectRatio) {
         delay(40L)
@@ -578,14 +555,13 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                         .clickable {
                             unlockHalLimits = !unlockHalLimits
                             cameraEngine.unlockHalLimits = unlockHalLimits
-                            val res = ShizukuHalBooster.applyDimensity7400Boost(unlockHalLimits)
-                            statusBanner = res.message
+                            statusBanner = if (unlockHalLimits) "Turbo HAL • Todo desbloqueado" else "Modo Stock"
                             textureViewRef.value?.let { cameraEngine.openCamera(it) }
                         }
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = if (unlockHalLimits) "HAL UNLOCKED" else "STOCK",
+                        text = if (unlockHalLimits) "TURBO HAL" else "STOCK",
                         color = if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF9CA3AF),
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Bold,
@@ -728,28 +704,26 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                     }
                 }
 
-                if (!isFrontCam && hasMacroLens && activePrimaryMode == "Foto" && !isRecording) {
+                if (!isFrontCam && activePrimaryMode == "Foto" && !isRecording) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .padding(end = 14.dp, bottom = 14.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(if (isMacroMode) Color(0xFFE5A93C) else Color(0xAA10131A))
+                            .background(if (isMacroMode) Color(0xFFE5A93C) else Color(0xBB10131A))
                             .border(
                                 1.dp,
-                                if (isMacroMode) Color(0xFFE5A93C) else Color(0x6638BDF8),
+                                if (isMacroMode) Color(0xFFE5A93C) else Color(0x8838BDF8),
                                 RoundedCornerShape(16.dp)
                             )
                             .clickable {
-                                textureViewRef.value?.let { tv ->
-                                    isMacroMode = cameraEngine.toggleMacroLens(tv)
-                                    statusBanner = if (isMacroMode) "Lente Macro (2MP) activo" else "Lente Principal (13MP)"
-                                }
+                                isMacroMode = cameraEngine.toggleMacroHd()
+                                zoomLevel = cameraEngine.zoomRatio
                             }
                             .padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Text(
-                            text = if (isMacroMode) "MACRO ON" else "MACRO 2MP",
+                            text = if (isMacroMode) "MACRO HD ON" else "MACRO HD",
                             color = if (isMacroMode) Color.Black else Color.White,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
@@ -1258,7 +1232,7 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                             textureViewRef.value?.let { tv ->
                                 cameraEngine.switchCamera(tv)
                                 isFrontCam = cameraEngine.isFrontCamera()
-                                isMacroMode = cameraEngine.isMacroActive()
+                                isMacroMode = cameraEngine.isMacroHdActive()
                                 zoomLevel = 1.0f
                             }
                         },
@@ -1405,7 +1379,7 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                 containerColor = Color(0xFF10131A),
                 title = {
                     Text(
-                        "Pipeline v3.0.2 • Samsung A02s (A12)",
+                        "Pipeline v3.1.0 • Samsung A02s (Sin Shizuku)",
                         color = Color(0xFF38BDF8),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
@@ -1414,30 +1388,18 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("• Equipo: ${Build.MODEL} (Android ${Build.VERSION.RELEASE})", color = Color.White, fontSize = 12.sp)
+                        Text("• Motor: 100% Autónomo (Sin Shizuku • Turbo HAL)", color = Color(0xFF10B981), fontSize = 12.sp)
+                        Text("• Macro HD: Enfoque cercano + recorte 2x (13.2MP)", color = Color(0xFFE5A93C), fontSize = 12.sp)
                         Text("• Offline: OpenCV YCrCb + Bilateral (Cero saturación)", color = Color.White, fontSize = 12.sp)
-                        Text("• Panorámica: Motor v3.0 Stitcher (Anti-temblor)", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                        Text("• Panorámica: Motor v3.0 Anti-temblor (OpenCV)", color = Color(0xFF38BDF8), fontSize = 12.sp)
                         Text("• Lentes detectados:", color = Color(0xFFE5A93C), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         Text(cameraEngine.getCameraDiagnostics(), color = Color(0xFFD1D5DB), fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
-                        Text("• Flash: Pulso LED sincronizado con obturador", color = Color(0xFF10B981), fontSize = 12.sp)
-                        Text("• Video: H.264 1080p@30fps (Snapdragon 450)", color = Color.White, fontSize = 12.sp)
-                        Text(
-                            "• Shizuku: ${if (ShizukuHalBooster.hasPermission()) "Autorizado" else "Pendiente"}",
-                            color = Color(0xFFE5A93C),
-                            fontSize = 12.sp
-                        )
+                        Text("• Flash: Pulso LED sincronizado • Video H.264 1080p", color = Color.White, fontSize = 12.sp)
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = {
-                        ShizukuHalBooster.requestPermission()
-                        showHardwareSheet = false
-                    }) {
-                        Text("Autorizar Shizuku", color = Color(0xFFE5A93C))
-                    }
-                },
-                dismissButton = {
                     TextButton(onClick = { showHardwareSheet = false }) {
-                        Text("Cerrar", color = Color(0xFF9CA3AF))
+                        Text("Cerrar", color = Color(0xFF38BDF8))
                     }
                 }
             )

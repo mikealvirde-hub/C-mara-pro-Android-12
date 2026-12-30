@@ -101,6 +101,29 @@ class Camera2Engine(
     private var macroBackCameraId: String? = null
     private var frontCameraId: String? = null
     private var useMacroLens: Boolean = false
+    private var macroHdEnabled: Boolean = false
+
+    fun isMacroHdActive(): Boolean = macroHdEnabled && !isFrontCamera()
+
+    fun toggleMacroHd(): Boolean {
+        if (isFrontCamera()) {
+            macroHdEnabled = false
+            return false
+        }
+        macroHdEnabled = !macroHdEnabled
+        if (macroHdEnabled) {
+            val maxZ = characteristics?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
+            zoomRatio = min(2.0f, max(1.0f, maxZ))
+            updatePreview()
+            triggerTouchFocus(0.5f, 0.5f, autoCaptureAfter = false)
+            onStatusUpdate("Macro HD 2x • Enfoque cercano (13MP)")
+        } else {
+            zoomRatio = 1.0f
+            updatePreview()
+            onStatusUpdate("Turbo HAL • Principal (13MP)")
+        }
+        return macroHdEnabled
+    }
 
     fun hasMacroLens(): Boolean {
         discoverCameraLenses()
@@ -253,7 +276,7 @@ class Camera2Engine(
 
     fun startBackgroundThread() {
         if (backgroundThread != null) return
-        // Prioridad URGENT_DISPLAY beneficia tanto a Modo Shizuku como a Modo Estándar
+        // Prioridad URGENT_DISPLAY nativa y autónoma
         backgroundThread = HandlerThread(
             "CamaraPro_A12_Thread",
             Process.THREAD_PRIORITY_URGENT_DISPLAY
@@ -333,6 +356,7 @@ class Camera2Engine(
 
     fun switchCamera(textureView: TextureView) {
         useMacroLens = false
+        macroHdEnabled = false
         lensFacing = if (lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
             CameraCharacteristics.LENS_FACING_FRONT
         } else {
@@ -398,10 +422,8 @@ class Camera2Engine(
                         isMacroActive() -> "Macro (${String.format(Locale.US, "%.1f", mp)}MP)"
                         else -> "Principal (${String.format(Locale.US, "%.1f", mp)}MP)"
                     }
-                    val modeTag = if (unlockHalLimits && ShizukuHalBooster.hasPermission()) {
-                        "Shizuku HAL+ • $sensorLabel"
-                    } else if (unlockHalLimits) {
-                        "HAL Boost • $sensorLabel"
+                    val modeTag = if (unlockHalLimits) {
+                        "Turbo HAL • $sensorLabel"
                     } else {
                         "Stock • $sensorLabel"
                     }
@@ -683,6 +705,7 @@ class Camera2Engine(
         } else {
             val afModes = characteristics?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
             val bestAf = when {
+                macroHdEnabled && !isFrontCamera() && afModes.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) -> CaptureRequest.CONTROL_AF_MODE_MACRO
                 afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) -> CaptureRequest.CONTROL_AF_MODE_AUTO
                 else -> CaptureRequest.CONTROL_AF_MODE_OFF
@@ -1308,7 +1331,7 @@ class Camera2Engine(
             var bmp = sourceBmp
             val frontShot = isFrontCamera()
 
-            // Capa 1 (100% Offline, funciona igual en Shizuku HAL+ y Modo Estándar):
+            // Capa 1 (100% Offline y autónoma):
             // OpenCV YCrCb (elimina puntos rojos/verdes) + Bilateral en Y (alisa grano oscuro sin saturar)
             bmp = if (openCvReady) {
                 applyOpenCvHybridDenoise(bmp, isFront = frontShot, strongMode = unlockHalLimits || nightModeEnabled)
@@ -1415,6 +1438,7 @@ class Camera2Engine(
             val bilateralD = if (isFront) 7 else 5
             val sigmaVal = when {
                 isFront -> 38.0
+                macroHdEnabled -> 12.0
                 strongMode -> 20.0
                 else -> 14.0
             }

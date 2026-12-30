@@ -11,8 +11,8 @@ android {
         applicationId = "com.mike.camara"
         minSdk = 29
         targetSdk = 32
-        versionCode = 20
-        versionName = "3.0.2-A02s-A12"
+        versionCode = 21
+        versionName = "3.1.0-A02s-NoShizuku"
         ndk {
             // Samsung Galaxy A02s usa Android 12 de 32 bits (armeabi-v7a); incluimos ambos para compatibilidad total
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -75,10 +75,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-
-    val shizukuVersion = "13.1.5"
-    implementation("dev.rikka.shizuku:api:$shizukuVersion")
-    implementation("dev.rikka.shizuku:provider:$shizukuVersion")
 
     implementation("androidx.exifinterface:exifinterface:1.3.7")
 
