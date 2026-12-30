@@ -201,6 +201,8 @@ fun CamaraAppScreen(
     var statusBanner by remember { mutableStateOf("Camera2 Android 12 • Listo") }
     var isRecording by remember { mutableStateOf(false) }
     var isFrontCam by remember { mutableStateOf(false) }
+    var isMacroMode by remember { mutableStateOf(false) }
+    val hasMacroLens = remember { cameraEngine.hasMacroLens() }
     var activePrimaryMode by remember { mutableStateOf(if (startInVideoMode) "Video" else "Foto") }
     var activeSubMode by remember { mutableStateOf<String?>(null) }
     var showTopDrawer by remember { mutableStateOf(false) }
@@ -726,6 +728,36 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                     }
                 }
 
+                if (!isFrontCam && hasMacroLens && activePrimaryMode == "Foto" && !isRecording) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 14.dp, bottom = 14.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (isMacroMode) Color(0xFFE5A93C) else Color(0xAA10131A))
+                            .border(
+                                1.dp,
+                                if (isMacroMode) Color(0xFFE5A93C) else Color(0x6638BDF8),
+                                RoundedCornerShape(16.dp)
+                            )
+                            .clickable {
+                                textureViewRef?.let { tv ->
+                                    isMacroMode = cameraEngine.toggleMacroLens(tv)
+                                    statusBanner = if (isMacroMode) "Lente Macro (2MP) activo" else "Lente Principal (13MP)"
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (isMacroMode) "MACRO ON" else "MACRO 2MP",
+                            color = if (isMacroMode) Color.Black else Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+
                 if (activePrimaryMode == "Panorámica") {
                     val isLevel = abs(panoPitchOffset) < 0.08f
                     val levelColor = if (isLevel) Color(0xFF10B981) else Color(0xFFEF4444)
@@ -746,7 +778,7 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = if (panoDirection >= 0) "PANORÁMICA IZQ ➔ DER" else "PANORÁMICA DER ➔ IZQ",
+                                text = if (panoDirection >= 0) "PANEO LENTO  [  ➔  ]" else "PANEO LENTO  [  ⬅  ]",
                                 color = Color(0xFFE5A93C),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
@@ -1226,6 +1258,7 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                             textureViewRef.value?.let { tv ->
                                 cameraEngine.switchCamera(tv)
                                 isFrontCam = cameraEngine.isFrontCamera()
+                                isMacroMode = cameraEngine.isMacroActive()
                                 zoomLevel = 1.0f
                             }
                         },
@@ -1372,7 +1405,7 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                 containerColor = Color(0xFF10131A),
                 title = {
                     Text(
-                        "Pipeline v2.5.0 • Android 12 (A02s)",
+                        "Pipeline v3.0.0 • Samsung A02s (A12)",
                         color = Color(0xFF38BDF8),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
@@ -1382,7 +1415,9 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("• Equipo: ${Build.MODEL} (Android ${Build.VERSION.RELEASE})", color = Color.White, fontSize = 12.sp)
                         Text("• Offline: OpenCV YCrCb + Bilateral (Cero saturación)", color = Color.White, fontSize = 12.sp)
-                        Text("• Panorámica: Barrido continuo tipo video (Sin giroscopio)", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                        Text("• Panorámica: Motor v3.0 Stitcher (Anti-temblor)", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                        Text("• Lentes detectados:", color = Color(0xFFE5A93C), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text(cameraEngine.getCameraDiagnostics(), color = Color(0xFFD1D5DB), fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
                         Text("• Flash: Pulso LED sincronizado con obturador", color = Color(0xFF10B981), fontSize = 12.sp)
                         Text("• Video: H.264 1080p@30fps (Snapdragon 450)", color = Color.White, fontSize = 12.sp)
                         Text(

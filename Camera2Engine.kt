@@ -54,6 +54,8 @@ import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
+import org.opencv.core.MatOfDouble
+import org.opencv.stitching.Stitcher
 import org.opencv.core.Mat
 import org.opencv.core.MatOfDMatch
 import org.opencv.core.MatOfKeyPoint
@@ -96,6 +98,83 @@ class Camera2Engine(
     private var currentBufferSize: Size = Size(1920, 1080)
 
     private var lensFacing: Int = CameraCharacteristics.LENS_FACING_BACK
+    private var mainBackCameraId: String? = null
+    private var macroBackCameraId: String? = null
+    private var frontCameraId: String? = null
+    private var useMacroLens: Boolean = false
+
+    fun hasMacroLens(): Boolean {
+        discoverCameraLenses()
+        return macroBackCameraId != null
+    }
+
+    fun isMacroActive(): Boolean = useMacroLens && !isFrontCamera() && macroBackCameraId != null
+
+    fun toggleMacroLens(textureView: TextureView): Boolean {
+        discoverCameraLenses()
+        if (macroBackCameraId == null) return false
+        lensFacing = CameraCharacteristics.LENS_FACING_BACK
+        useMacroLens = !useMacroLens
+        zoomRatio = 1.0f
+        exposureCompensation = 0
+        retryCount = 0
+        openCamera(textureView)
+        return useMacroLens
+    }
+
+    fun getCameraDiagnostics(): String {
+        discoverCameraLenses()
+        val sb = StringBuilder()
+        try {
+            for (id in cameraManager.cameraIdList) {
+                val c = cameraManager.getCameraCharacteristics(id)
+                val facing = when (c.get(CameraCharacteristics.LENS_FACING)) {
+                    CameraCharacteristics.LENS_FACING_BACK -> "Trasera"
+                    CameraCharacteristics.LENS_FACING_FRONT -> "Frontal"
+                    else -> "Ext"
+                }
+                val px = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                val mp = if (px != null) (px.width * px.height) / 1_000_000.0 else 0.0
+                val tag = when (id) {
+                    mainBackCameraId -> " [Principal]"
+                    macroBackCameraId -> " [Macro]"
+                    frontCameraId -> " [Selfie]"
+                    else -> ""
+                }
+                sb.append("ID $id: $facing ${String.format(Locale.US, "%.1f", mp)}MP$tag
+")
+            }
+        } catch (_: Throwable) {
+            sb.append("No se pudo leer lista de lentes")
+        }
+        return sb.toString().trim()
+    }
+
+    private fun discoverCameraLenses() {
+        if (mainBackCameraId != null || frontCameraId != null) return
+        try {
+            val backList = mutableListOf<Pair<String, Double>>()
+            for (id in cameraManager.cameraIdList) {
+                val c = cameraManager.getCameraCharacteristics(id)
+                val facing = c.get(CameraCharacteristics.LENS_FACING)
+                val px = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                val mp = if (px != null) (px.width * px.height) / 1_000_000.0 else 0.0
+                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    backList.add(id to mp)
+                } else if (facing == CameraCharacteristics.LENS_FACING_FRONT && frontCameraId == null) {
+                    frontCameraId = id
+                }
+            }
+            if (backList.isNotEmpty()) {
+                backList.sortByDescending { it.second }
+                mainBackCameraId = backList.first().first
+                // Si el HAL expone un lente trasero secundario (ej. Macro 2MP del A02s), lo asignamos
+                val secondary = backList.drop(1).firstOrNull { it.second >= 1.5 && it.second <= 5.5 }
+                macroBackCameraId = secondary?.first
+            }
+        } catch (_: Throwable) {
+        }
+    }
     private var currentCameraId: String = "0"
     private var characteristics: CameraCharacteristics? = null
     private var retryCount = 0
@@ -148,15 +227,12 @@ class Camera2Engine(
     var manualFocusDistance: Float? = null
     var wbMode: Int = CaptureRequest.CONTROL_AWB_MODE_AUTO
 
-    // Motor de Panorámica Continua tipo video (barrido directo por flujo óptico OpenCV, sin giroscopio)
+    // Motor Panorámico v3.0 estilo Samsung: guía en vivo + cuadros clave nítidos + OpenCV Stitcher anti-temblor
     private var isCapturingPanorama = false
     private var panoDirection: Int = 1
-    private var panoCanvasBitmap: Bitmap? = null
-    private var panoCanvas: Canvas? = null
-    private var panoCursorX: Int = 0
-    private var panoMaxWidth: Int = 0
-    private var panoBaseHeight: Int = 0
-    private var panoMarginY: Int = 0
+    private val panoKeyframes = mutableListOf<Bitmap>()
+    private var panoAccumulatedDxPx: Float = 0f
+    private var panoSinceLastKeyDxPx: Float = 0f
     private var panoCumulativeDy: Float = 0f
     private var panoPitchOffset: Float = 0f
     private var panoPrevGrayFloat: Mat? = null
@@ -165,8 +241,7 @@ class Camera2Engine(
     private var panoFrameHeight: Int = 0
     private var panoTickRunnable: Runnable? = null
     private var panoBusyProcessingFrame = false
-    private var panoMinDrawnY: Int = 0
-    private var panoMaxDrawnY: Int = 0
+    private val panoMaxKeyframes = 9
 
     private var nightBurstRemaining = 0
     private val nightBurstBitmaps = mutableListOf<Bitmap>()
@@ -259,6 +334,7 @@ class Camera2Engine(
     }
 
     fun switchCamera(textureView: TextureView) {
+        useMacroLens = false
         lensFacing = if (lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
             CameraCharacteristics.LENS_FACING_FRONT
         } else {
@@ -276,10 +352,16 @@ class Camera2Engine(
         startBackgroundThread()
         closeCamera(keepThread = true)
         try {
-            val selectedId = cameraManager.cameraIdList.firstOrNull { id ->
-                val chars = cameraManager.getCameraCharacteristics(id)
-                chars.get(CameraCharacteristics.LENS_FACING) == lensFacing
-            } ?: cameraManager.cameraIdList.first()
+            discoverCameraLenses()
+            val selectedId = when {
+                lensFacing == CameraCharacteristics.LENS_FACING_FRONT && frontCameraId != null -> frontCameraId!!
+                useMacroLens && macroBackCameraId != null -> macroBackCameraId!!
+                lensFacing == CameraCharacteristics.LENS_FACING_BACK && mainBackCameraId != null -> mainBackCameraId!!
+                else -> cameraManager.cameraIdList.firstOrNull { id ->
+                    val chars = cameraManager.getCameraCharacteristics(id)
+                    chars.get(CameraCharacteristics.LENS_FACING) == lensFacing
+                } ?: cameraManager.cameraIdList.first()
+            }
 
             currentCameraId = selectedId
             characteristics = cameraManager.getCameraCharacteristics(selectedId)
@@ -313,10 +395,10 @@ class Camera2Engine(
                     cameraDevice = camera
                     createCameraPreviewSession()
                     val mp = (largestSize.width * largestSize.height) / 1_000_000.0
-                    val sensorLabel = if (isFrontCamera()) {
-                        "Frontal (${String.format(Locale.US, "%.1f", mp)}MP)"
-                    } else {
-                        "Trasera (${String.format(Locale.US, "%.1f", mp)}MP)"
+                    val sensorLabel = when {
+                        isFrontCamera() -> "Frontal (${String.format(Locale.US, "%.1f", mp)}MP)"
+                        isMacroActive() -> "Macro (${String.format(Locale.US, "%.1f", mp)}MP)"
+                        else -> "Principal (${String.format(Locale.US, "%.1f", mp)}MP)"
                     }
                     val modeTag = if (unlockHalLimits && ShizukuHalBooster.hasPermission()) {
                         "Shizuku HAL+ • $sensorLabel"
@@ -862,10 +944,10 @@ class Camera2Engine(
             return
         }
 
-        // Escalamos a altura segura para 32-bit (Samsung A02s) y fluidez tipo video
-        val targetH = min(720, firstRaw.height)
+        // Altura óptima para Stitcher en 32-bit (Samsung A02s) sin desbordar RAM
+        val targetH = min(800, firstRaw.height)
         val scale = targetH.toFloat() / firstRaw.height.toFloat()
-        val targetW = max(160, (firstRaw.width * scale).toInt())
+        val targetW = max(200, (firstRaw.width * scale).toInt())
         val firstFrame = if (scale < 0.99f) {
             val s = Bitmap.createScaledBitmap(firstRaw, targetW, targetH, true)
             firstRaw.recycle()
@@ -878,30 +960,13 @@ class Camera2Engine(
         panoDirection = direction
         panoFrameWidth = firstFrame.width
         panoFrameHeight = firstFrame.height
-        panoMarginY = (panoFrameHeight * 0.14f).toInt()
-        panoBaseHeight = panoFrameHeight + panoMarginY * 2
-        // Ancho objetivo: ~3.2x el ancho de un cuadro (barrido panorámico amplio)
-        panoMaxWidth = (panoFrameWidth * 3.2f).toInt()
+        panoAccumulatedDxPx = 0f
+        panoSinceLastKeyDxPx = 0f
         panoCumulativeDy = 0f
         panoPitchOffset = 0f
 
-        try {
-            panoCanvasBitmap = Bitmap.createBitmap(panoMaxWidth, panoBaseHeight, Bitmap.Config.ARGB_8888)
-            panoCanvas = Canvas(panoCanvasBitmap!!)
-        } catch (_: OutOfMemoryError) {
-            firstFrame.recycle()
-            onStatusUpdate("Memoria insuficiente para panorámica")
-            return
-        }
+        panoKeyframes.add(firstFrame)
 
-        // Pintamos la primera mitad inicial del cuadro en el lienzo
-        val startX = if (panoDirection >= 0) 0 else panoMaxWidth - panoFrameWidth
-        panoCanvas?.drawBitmap(firstFrame, startX.toFloat(), panoMarginY.toFloat(), null)
-        panoCursorX = if (panoDirection >= 0) panoFrameWidth / 2 else panoMaxWidth - panoFrameWidth / 2
-        panoMinDrawnY = panoMarginY
-        panoMaxDrawnY = panoMarginY + panoFrameHeight
-
-        // Preparamos referencia de flujo óptico (phaseCorrelate) en escala reducida para máxima velocidad
         if (openCvReady) {
             panoPrevGrayFloat = bitmapToSmallFloatGray(firstFrame)
             panoPrevGrayFloat?.let { m ->
@@ -909,7 +974,6 @@ class Camera2Engine(
                 Imgproc.createHanningWindow(panoHannWindow, m.size(), CvType.CV_32FC1)
             }
         }
-        firstFrame.recycle()
 
         isCapturingPanorama = true
         panoBusyProcessingFrame = false
@@ -925,9 +989,9 @@ class Camera2Engine(
             actionSound.play(MediaActionSound.START_VIDEO_RECORDING)
         }
 
-        val initialStrip = buildLiveSweepPreview()
-        onPanoramaProgress(0.05f, 0f, true, initialStrip)
-        onStatusUpdate("Panorámica continua • Desliza suavemente")
+        val initialStrip = buildLiveKeyframePreview()
+        onPanoramaProgress(0.08f, 0f, true, initialStrip)
+        onStatusUpdate("Panorámica v3.0 • Paneo lento y uniforme")
         scheduleNextPanoramaTick()
     }
 
@@ -935,16 +999,16 @@ class Camera2Engine(
         if (!isCapturingPanorama) return
         val runnable = Runnable {
             if (!isCapturingPanorama) return@Runnable
-            captureAndBlendSweepFrame()
+            captureAndTrackPanoramaFrame()
             if (isCapturingPanorama) {
                 scheduleNextPanoramaTick()
             }
         }
         panoTickRunnable = runnable
-        backgroundHandler?.postDelayed(runnable, 65L)
+        backgroundHandler?.postDelayed(runnable, 75L)
     }
 
-    private fun captureAndBlendSweepFrame() {
+    private fun captureAndTrackPanoramaFrame() {
         if (!isCapturingPanorama || panoBusyProcessingFrame) return
         val tv = activeTextureView ?: return
         val raw = tv.bitmap ?: return
@@ -961,6 +1025,7 @@ class Camera2Engine(
 
             var dxFull = 0f
             var dyFull = 0f
+            var frameSharpness = 100.0
 
             if (openCvReady && panoPrevGrayFloat != null && panoHannWindow != null) {
                 val currGray = bitmapToSmallFloatGray(frame)
@@ -968,78 +1033,69 @@ class Camera2Engine(
                     val shift = Imgproc.phaseCorrelate(panoPrevGrayFloat, currGray, panoHannWindow)
                     val scaleX = panoFrameWidth.toFloat() / currGray.cols().toFloat()
                     val scaleY = panoFrameHeight.toFloat() / currGray.rows().toFloat()
-                    // phaseCorrelate devuelve el desplazamiento de la imagen; invertir signo da movimiento de cámara
                     dxFull = (-shift.x * scaleX).toFloat()
                     dyFull = (-shift.y * scaleY).toFloat()
+                    frameSharpness = computeLaplacianSharpness(currGray)
                     panoPrevGrayFloat?.release()
                     panoPrevGrayFloat = currGray
                 }
             } else {
-                // Respaldo suave si OpenCV no está listo
-                dxFull = (panoFrameWidth * 0.025f) * panoDirection
+                dxFull = (panoFrameWidth * 0.03f) * panoDirection
             }
 
             val forwardMove = dxFull * panoDirection
-            // Solo pintamos franja cuando hay avance real en la dirección elegida (evita duplicados al quedarse quieto)
-            if (forwardMove >= 3.0f && forwardMove <= panoFrameWidth * 0.25f) {
-                val stepPx = forwardMove.toInt().coerceIn(3, panoFrameWidth / 5)
-                panoCumulativeDy = (panoCumulativeDy + dyFull).coerceIn(-panoMarginY.toFloat(), panoMarginY.toFloat())
-                panoPitchOffset = (panoCumulativeDy / max(1f, panoMarginY.toFloat())).coerceIn(-0.45f, 0.45f)
+            // Zona muerta anti-temblor: ignora micro-vibraciones menores a 2.5px y saltos bruscos
+            if (forwardMove >= 2.5f && forwardMove <= panoFrameWidth * 0.30f) {
+                panoAccumulatedDxPx += forwardMove
+                panoSinceLastKeyDxPx += forwardMove
+                // Suavizado vertical tolerante al pulso natural de la mano
+                val dampedDy = if (kotlin.math.abs(dyFull) < 3.5f) 0f else dyFull * 0.65f
+                panoCumulativeDy = (panoCumulativeDy + dampedDy).coerceIn(-panoFrameHeight * 0.25f, panoFrameHeight * 0.25f)
+                panoPitchOffset = (panoCumulativeDy / max(1f, panoFrameHeight * 0.22f)).coerceIn(-0.45f, 0.45f)
+            }
 
-                val drawY = (panoMarginY + panoCumulativeDy.toInt()).coerceIn(0, panoBaseHeight - panoFrameHeight)
-                if (drawY > panoMinDrawnY) panoMinDrawnY = drawY
-                if (drawY + panoFrameHeight < panoMaxDrawnY) panoMaxDrawnY = drawY + panoFrameHeight
+            // Capturamos un cuadro clave limpio cada ~24% de avance horizontal (solapamiento ~76% ideal para Stitcher)
+            val keyStepPx = panoFrameWidth * 0.24f
+            val totalTargetPx = keyStepPx * (panoMaxKeyframes - 1)
+            val progress = (panoAccumulatedDxPx / max(1f, totalTargetPx)).coerceIn(0.08f, 1f)
 
-                val feather = min(14, max(4, stepPx))
-                val sliceW = min(panoFrameWidth / 2, stepPx + feather)
-                val srcCenterX = (panoFrameWidth / 2) - (sliceW / 2)
-                val slice = Bitmap.createBitmap(frame, srcCenterX.coerceAtLeast(0), 0, sliceW, panoFrameHeight)
-                val feathered = createSweepFeatherBitmap(slice, feather, leftToRight = panoDirection >= 0)
-                if (feathered !== slice) slice.recycle()
-
-                if (panoDirection >= 0) {
-                    val drawX = (panoCursorX - feather).coerceIn(0, panoMaxWidth - sliceW)
-                    panoCanvas?.drawBitmap(feathered, drawX.toFloat(), drawY.toFloat(), null)
-                    panoCursorX += stepPx
-                } else {
-                    val drawX = (panoCursorX - stepPx).coerceIn(0, panoMaxWidth - sliceW)
-                    panoCanvas?.drawBitmap(feathered, drawX.toFloat(), drawY.toFloat(), null)
-                    panoCursorX -= stepPx
-                }
-                feathered.recycle()
-
-                val totalTravel = (panoMaxWidth - panoFrameWidth).coerceAtLeast(1)
-                val traveled = if (panoDirection >= 0) {
-                    (panoCursorX - panoFrameWidth / 2).coerceAtLeast(0)
-                } else {
-                    ((panoMaxWidth - panoFrameWidth / 2) - panoCursorX).coerceAtLeast(0)
-                }
-                val progress = (traveled.toFloat() / totalTravel.toFloat()).coerceIn(0.05f, 1f)
-                val liveStrip = buildLiveSweepPreview()
+            // Solo guardamos el cuadro clave si tiene buena nitidez (evita fotos borrosas por temblor)
+            if (panoSinceLastKeyDxPx >= keyStepPx && (frameSharpness >= 18.0 || panoSinceLastKeyDxPx >= keyStepPx * 1.35f)) {
+                panoSinceLastKeyDxPx = 0f
+                panoKeyframes.add(frame)
+                val liveStrip = buildLiveKeyframePreview()
                 onPanoramaProgress(progress, panoPitchOffset, true, liveStrip)
 
-                if (progress >= 0.98f) {
-                    frame.recycle()
+                if (panoKeyframes.size >= panoMaxKeyframes) {
                     panoBusyProcessingFrame = false
                     finishPanoramaCapture()
                     return
                 }
             } else {
-                // Actualizamos solo el nivelador aunque el usuario esté quieto
-                val totalTravel = (panoMaxWidth - panoFrameWidth).coerceAtLeast(1)
-                val traveled = if (panoDirection >= 0) {
-                    (panoCursorX - panoFrameWidth / 2).coerceAtLeast(0)
-                } else {
-                    ((panoMaxWidth - panoFrameWidth / 2) - panoCursorX).coerceAtLeast(0)
-                }
-                val progress = (traveled.toFloat() / totalTravel.toFloat()).coerceIn(0.05f, 1f)
+                frame.recycle()
                 onPanoramaProgress(progress, panoPitchOffset, true, null)
             }
-
-            frame.recycle()
         } catch (_: Throwable) {
         } finally {
             panoBusyProcessingFrame = false
+        }
+    }
+
+    private fun computeLaplacianSharpness(grayFloat: Mat): Double {
+        val lap = Mat()
+        val mean = MatOfDouble()
+        val stddev = MatOfDouble()
+        return try {
+            Imgproc.Laplacian(grayFloat, lap, CvType.CV_64F)
+            Core.meanStdDev(lap, mean, stddev)
+            val s = stddev.get(0, 0)?.get(0) ?: 10.0
+            s * s
+        } catch (_: Throwable) {
+            50.0
+        } finally {
+            lap.release()
+            mean.release()
+            stddev.release()
         }
     }
 
@@ -1064,46 +1120,25 @@ class Camera2Engine(
         }
     }
 
-    private fun createSweepFeatherBitmap(src: Bitmap, featherWidth: Int, leftToRight: Boolean): Bitmap {
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val c = Canvas(out)
-        c.drawBitmap(src, 0f, 0f, null)
-        val fw = min(featherWidth, src.width / 2).coerceAtLeast(2).toFloat()
-        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-            shader = if (leftToRight) {
-                LinearGradient(0f, 0f, fw, 0f, Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
-            } else {
-                LinearGradient(src.width - fw, 0f, src.width.toFloat(), 0f, Color.BLACK, Color.TRANSPARENT, Shader.TileMode.CLAMP)
-            }
-        }
-        if (leftToRight) {
-            c.drawRect(0f, 0f, fw, src.height.toFloat(), maskPaint)
-        } else {
-            c.drawRect(src.width - fw, 0f, src.width.toFloat(), src.height.toFloat(), maskPaint)
-        }
-        return out
-    }
-
-    private fun buildLiveSweepPreview(): Bitmap? {
-        val full = panoCanvasBitmap ?: return null
-        val cropLeft: Int
-        val cropRight: Int
-        if (panoDirection >= 0) {
-            cropLeft = 0
-            cropRight = (panoCursorX + panoFrameWidth / 6).coerceIn(panoFrameWidth / 2, panoMaxWidth)
-        } else {
-            cropLeft = (panoCursorX - panoFrameWidth / 6).coerceIn(0, panoMaxWidth - panoFrameWidth / 2)
-            cropRight = panoMaxWidth
-        }
-        val cropW = (cropRight - cropLeft).coerceAtLeast(64)
+    private fun buildLiveKeyframePreview(): Bitmap? {
+        if (panoKeyframes.isEmpty()) return null
         return try {
-            val sub = Bitmap.createBitmap(full, cropLeft, panoMarginY, cropW, panoFrameHeight)
-            val thumbH = 120
-            val thumbW = max(60, (cropW * (thumbH.toFloat() / panoFrameHeight.toFloat())).toInt())
-            val scaled = Bitmap.createScaledBitmap(sub, thumbW, thumbH, true)
-            if (scaled !== sub) sub.recycle()
-            scaled
+            val thumbH = 110
+            val count = panoKeyframes.size
+            val sliceW = max(24, (panoFrameWidth * 0.28f * (thumbH.toFloat() / panoFrameHeight.toFloat())).toInt())
+            val firstW = max(48, (panoFrameWidth * (thumbH.toFloat() / panoFrameHeight.toFloat())).toInt())
+            val totalW = firstW + max(0, count - 1) * sliceW
+            val out = Bitmap.createBitmap(totalW, thumbH, Bitmap.Config.ARGB_8888)
+            val c = Canvas(out)
+            val ordered = if (panoDirection >= 0) panoKeyframes else panoKeyframes.reversed()
+            var x = 0
+            for (i in ordered.indices) {
+                val scaled = Bitmap.createScaledBitmap(ordered[i], firstW, thumbH, true)
+                c.drawBitmap(scaled, x.toFloat(), 0f, null)
+                scaled.recycle()
+                x += sliceW
+            }
+            out
         } catch (_: Throwable) {
             null
         }
@@ -1126,9 +1161,8 @@ class Camera2Engine(
         panoPrevGrayFloat = null
         panoHannWindow?.release()
         panoHannWindow = null
-        panoCanvasBitmap?.recycle()
-        panoCanvasBitmap = null
-        panoCanvas = null
+        panoKeyframes.forEach { if (!it.isRecycled) it.recycle() }
+        panoKeyframes.clear()
     }
 
     private fun finishPanoramaCapture() {
@@ -1142,49 +1176,91 @@ class Camera2Engine(
             actionSound.play(MediaActionSound.STOP_VIDEO_RECORDING)
         }
 
-        val full = panoCanvasBitmap
-        panoCanvasBitmap = null
-        panoCanvas = null
         panoPrevGrayFloat?.release()
         panoPrevGrayFloat = null
         panoHannWindow?.release()
         panoHannWindow = null
 
-        if (full == null) {
-            onStatusUpdate("Panorámica cancelada")
-            return
-        }
+        val framesCopy = panoKeyframes.toList()
+        panoKeyframes.clear()
 
-        val cropLeft: Int
-        val cropRight: Int
-        if (panoDirection >= 0) {
-            cropLeft = 0
-            cropRight = panoCursorX.coerceIn(0, panoMaxWidth)
-        } else {
-            cropLeft = panoCursorX.coerceIn(0, panoMaxWidth)
-            cropRight = panoMaxWidth
-        }
-        val finalW = cropRight - cropLeft
-        if (finalW < (panoFrameWidth * 0.75f).toInt()) {
-            full.recycle()
+        if (framesCopy.size < 2) {
+            framesCopy.forEach { if (!it.isRecycled) it.recycle() }
             onStatusUpdate("Panorámica cancelada (desliza un poco más)")
             return
         }
 
-        val topY = panoMinDrawnY.coerceIn(0, panoBaseHeight - 120)
-        val botY = panoMaxDrawnY.coerceIn(topY + 100, panoBaseHeight)
-        val finalH = botY - topY
+        val orderedFrames = if (panoDirection >= 0) framesCopy else framesCopy.reversed()
+        onStatusUpdate("Cosiendo panorámica (${orderedFrames.size} cuadros)...")
 
-        onStatusUpdate("Guardando panorámica continua...")
         backgroundHandler?.post {
-            try {
-                val cropped = Bitmap.createBitmap(full, cropLeft, topY, finalW, finalH)
-                if (cropped !== full) full.recycle()
-                finalizeAndSaveBitmap(cropped, "IMG_PANO_")
-            } catch (_: Throwable) {
-                full.recycle()
-                onStatusUpdate("Error guardando panorámica")
+            val resultBmp = stitchKeyframesSamsungStyle(orderedFrames)
+            orderedFrames.forEach { if (!it.isRecycled) it.recycle() }
+            if (resultBmp != null) {
+                finalizeAndSaveBitmap(resultBmp, "IMG_PANO_")
+            } else {
+                onStatusUpdate("No se pudo unir la panorámica (mueve más lento)")
             }
+        }
+    }
+
+    private fun stitchKeyframesSamsungStyle(frames: List<Bitmap>): Bitmap? {
+        // 1. Intento principal: OpenCV Stitcher (Homografía completa + corrección de pulso + mezcla multibanda)
+        if (openCvReady) {
+            val mats = ArrayList<Mat>(frames.size)
+            val panoMat = Mat()
+            try {
+                for (bmp in frames) {
+                    val rgba = Mat()
+                    val bgr = Mat()
+                    Utils.bitmapToMat(bmp, rgba)
+                    Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+                    rgba.release()
+                    mats.add(bgr)
+                }
+                val stitcher = Stitcher.create(Stitcher.PANORAMA)
+                val status = stitcher.stitch(mats, panoMat)
+                if (status == Stitcher.OK && !panoMat.empty() && panoMat.cols() > panoFrameWidth) {
+                    val outRgba = Mat()
+                    Imgproc.cvtColor(panoMat, outRgba, Imgproc.COLOR_BGR2RGBA)
+                    val outBmp = Bitmap.createBitmap(outRgba.cols(), outRgba.rows(), Bitmap.Config.ARGB_8888)
+                    Utils.matToBitmap(outRgba, outBmp)
+                    outRgba.release()
+                    return outBmp
+                }
+            } catch (_: Throwable) {
+            } finally {
+                mats.forEach { it.release() }
+                panoMat.release()
+            }
+        }
+
+        // 2. Respaldo suave si la escena tiene poca textura (ej. pared lisa): mezcla con degradado ancho
+        return try {
+            val fw = frames.first().width
+            val fh = frames.first().height
+            val step = (fw * 0.28f).toInt().coerceAtLeast(32)
+            val totalW = fw + (frames.size - 1) * step
+            val out = Bitmap.createBitmap(totalW, fh, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            canvas.drawBitmap(frames.first(), 0f, 0f, null)
+            val featherW = (fw * 0.24f).toInt().coerceAtLeast(24)
+            for (i in 1 until frames.size) {
+                val src = frames[i]
+                val blended = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+                val bc = Canvas(blended)
+                bc.drawBitmap(src, 0f, 0f, null)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+                    shader = LinearGradient(0f, 0f, featherW.toFloat(), 0f, Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
+                }
+                bc.drawRect(0f, 0f, featherW.toFloat(), src.height.toFloat(), paint)
+                canvas.drawBitmap(blended, (i * step).toFloat(), 0f, null)
+                blended.recycle()
+            }
+            out
+        } catch (_: Throwable) {
+            null
         }
     }
 

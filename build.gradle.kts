@@ -11,8 +11,8 @@ android {
         applicationId = "com.mike.camara"
         minSdk = 29
         targetSdk = 32
-        versionCode = 17
-        versionName = "2.5.0-A02s-A12"
+        versionCode = 18
+        versionName = "3.0.0-A02s-A12"
         ndk {
             // Samsung Galaxy A02s usa Android 12 de 32 bits (armeabi-v7a); incluimos ambos para compatibilidad total
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
