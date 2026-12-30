@@ -202,7 +202,6 @@ fun CamaraAppScreen(
     var isRecording by remember { mutableStateOf(false) }
     var isFrontCam by remember { mutableStateOf(false) }
     var isMacroMode by remember { mutableStateOf(false) }
-    val hasMacroLens = remember { cameraEngine.hasMacroLens() }
     var activePrimaryMode by remember { mutableStateOf(if (startInVideoMode) "Video" else "Foto") }
     var activeSubMode by remember { mutableStateOf<String?>(null) }
     var showTopDrawer by remember { mutableStateOf(false) }
@@ -284,6 +283,7 @@ fun CamaraAppScreen(
             }
         )
     }
+    val hasMacroLens = remember { cameraEngine.hasMacroLens() }
 
     LaunchedEffect(aspectRatio) {
         delay(40L)
@@ -741,7 +741,7 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                                 RoundedCornerShape(16.dp)
                             )
                             .clickable {
-                                textureViewRef?.let { tv ->
+                                textureViewRef.value?.let { tv ->
                                     isMacroMode = cameraEngine.toggleMacroLens(tv)
                                     statusBanner = if (isMacroMode) "Lente Macro (2MP) activo" else "Lente Principal (13MP)"
                                 }
@@ -1405,7 +1405,7 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                 containerColor = Color(0xFF10131A),
                 title = {
                     Text(
-                        "Pipeline v3.0.0 • Samsung A02s (A12)",
+                        "Pipeline v3.0.1 • Samsung A02s (A12)",
                         color = Color(0xFF38BDF8),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold

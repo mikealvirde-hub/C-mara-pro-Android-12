@@ -55,7 +55,6 @@ import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.MatOfDouble
-import org.opencv.stitching.Stitcher
 import org.opencv.core.Mat
 import org.opencv.core.MatOfDMatch
 import org.opencv.core.MatOfKeyPoint
@@ -1205,48 +1204,73 @@ class Camera2Engine(
     }
 
     private fun stitchKeyframesSamsungStyle(frames: List<Bitmap>): Bitmap? {
-        // 1. Intento principal: OpenCV Stitcher (Homografía completa + corrección de pulso + mezcla multibanda)
+        if (frames.isEmpty()) return null
+        if (frames.size == 1) return frames.first().copy(Bitmap.Config.ARGB_8888, false)
+
+        val fw = frames.first().width
+        val fh = frames.first().height
+        val positionsX = IntArray(frames.size)
+        val positionsY = IntArray(frames.size)
+        positionsX[0] = 0
+        positionsY[0] = 0
+
+        // 1. Alineación exacta cuadro-a-cuadro con OpenCV phaseCorrelate (corrige temblor vertical y velocidad irregular)
         if (openCvReady) {
-            val mats = ArrayList<Mat>(frames.size)
-            val panoMat = Mat()
+            var prevGray = bitmapToSmallFloatGray(frames[0])
+            val hann = Mat()
+            if (prevGray != null) {
+                Imgproc.createHanningWindow(hann, prevGray.size(), CvType.CV_32FC1)
+            }
             try {
-                for (bmp in frames) {
-                    val rgba = Mat()
-                    val bgr = Mat()
-                    Utils.bitmapToMat(bmp, rgba)
-                    Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
-                    rgba.release()
-                    mats.add(bgr)
-                }
-                val stitcher = Stitcher.create(Stitcher.PANORAMA)
-                val status = stitcher.stitch(mats, panoMat)
-                if (status == Stitcher.OK && !panoMat.empty() && panoMat.cols() > panoFrameWidth) {
-                    val outRgba = Mat()
-                    Imgproc.cvtColor(panoMat, outRgba, Imgproc.COLOR_BGR2RGBA)
-                    val outBmp = Bitmap.createBitmap(outRgba.cols(), outRgba.rows(), Bitmap.Config.ARGB_8888)
-                    Utils.matToBitmap(outRgba, outBmp)
-                    outRgba.release()
-                    return outBmp
+                for (i in 1 until frames.size) {
+                    val currGray = bitmapToSmallFloatGray(frames[i])
+                    var dx = (fw * 0.24f).toInt()
+                    var dy = 0
+                    if (prevGray != null && currGray != null && !hann.empty()) {
+                        val shift = Imgproc.phaseCorrelate(prevGray, currGray, hann)
+                        val scaleX = fw.toFloat() / currGray.cols().toFloat()
+                        val scaleY = fh.toFloat() / currGray.rows().toFloat()
+                        val estDx = (-shift.x * scaleX).toInt()
+                        val estDy = (-shift.y * scaleY).toInt()
+                        if (estDx in (fw * 0.08f).toInt()..(fw * 0.65f).toInt()) {
+                            dx = estDx
+                        }
+                        dy = estDy.coerceIn(-(fh * 0.12f).toInt(), (fh * 0.12f).toInt())
+                    }
+                    positionsX[i] = positionsX[i - 1] + dx
+                    positionsY[i] = positionsY[i - 1] + dy
+                    prevGray?.release()
+                    prevGray = currGray
                 }
             } catch (_: Throwable) {
             } finally {
-                mats.forEach { it.release() }
-                panoMat.release()
+                prevGray?.release()
+                hann.release()
+            }
+        } else {
+            val step = (fw * 0.24f).toInt().coerceAtLeast(32)
+            for (i in 1 until frames.size) {
+                positionsX[i] = i * step
+                positionsY[i] = 0
             }
         }
 
-        // 2. Respaldo suave si la escena tiene poca textura (ej. pared lisa): mezcla con degradado ancho
+        // 2. Lienzo compensado en Y y recorte de banda vertical limpia (sin bordes negros por pulso)
         return try {
-            val fw = frames.first().width
-            val fh = frames.first().height
-            val step = (fw * 0.28f).toInt().coerceAtLeast(32)
-            val totalW = fw + (frames.size - 1) * step
-            val out = Bitmap.createBitmap(totalW, fh, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(out)
-            canvas.drawBitmap(frames.first(), 0f, 0f, null)
-            val featherW = (fw * 0.24f).toInt().coerceAtLeast(24)
+            val minY = positionsY.minOrNull() ?: 0
+            val maxY = positionsY.maxOrNull() ?: 0
+            val offsetY = -minY
+            val totalW = (positionsX.last() + fw).coerceAtLeast(fw)
+            val totalH = (fh + (maxY - minY)).coerceAtLeast(fh)
+
+            val fullCanvasBmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(fullCanvasBmp)
+            canvas.drawBitmap(frames[0], positionsX[0].toFloat(), (positionsY[0] + offsetY).toFloat(), null)
+
             for (i in 1 until frames.size) {
                 val src = frames[i]
+                val overlap = (positionsX[i - 1] + fw - positionsX[i]).coerceIn(24, fw / 2)
+                val featherW = (overlap * 0.45f).toInt().coerceIn(20, fw / 3)
                 val blended = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
                 val bc = Canvas(blended)
                 bc.drawBitmap(src, 0f, 0f, null)
@@ -1255,10 +1279,20 @@ class Camera2Engine(
                     shader = LinearGradient(0f, 0f, featherW.toFloat(), 0f, Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
                 }
                 bc.drawRect(0f, 0f, featherW.toFloat(), src.height.toFloat(), paint)
-                canvas.drawBitmap(blended, (i * step).toFloat(), 0f, null)
+                canvas.drawBitmap(blended, positionsX[i].toFloat(), (positionsY[i] + offsetY).toFloat(), null)
                 blended.recycle()
             }
-            out
+
+            val validTop = (maxY + offsetY).coerceIn(0, totalH - 100)
+            val validBottom = (minY + offsetY + fh).coerceIn(validTop + 100, totalH)
+            val cropH = validBottom - validTop
+            if (cropH in 100 until totalH) {
+                val cleanCrop = Bitmap.createBitmap(fullCanvasBmp, 0, validTop, totalW, cropH)
+                fullCanvasBmp.recycle()
+                cleanCrop
+            } else {
+                fullCanvasBmp
+            }
         } catch (_: Throwable) {
             null
         }
