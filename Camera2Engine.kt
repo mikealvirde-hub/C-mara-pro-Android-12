@@ -140,8 +140,7 @@ class Camera2Engine(
                     frontCameraId -> " [Selfie]"
                     else -> ""
                 }
-                sb.append("ID $id: $facing ${String.format(Locale.US, "%.1f", mp)}MP$tag
-")
+                sb.append("ID $id: $facing ${String.format(Locale.US, "%.1f", mp)}MP$tag\n")
             }
         } catch (_: Throwable) {
             sb.append("No se pudo leer lista de lentes")

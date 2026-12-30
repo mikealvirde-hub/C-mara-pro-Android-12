@@ -1405,7 +1405,7 @@ if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981)
                 containerColor = Color(0xFF10131A),
                 title = {
                     Text(
-                        "Pipeline v3.0.1 • Samsung A02s (A12)",
+                        "Pipeline v3.0.2 • Samsung A02s (A12)",
                         color = Color(0xFF38BDF8),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
